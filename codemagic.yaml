@@ -1,0 +1,170 @@
+workflows:
+  us-cloud-android:
+    name: U S Cloud Android Builder
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    scripts:
+      - name: Prepare Project & Apply U S Cloud Config
+        script: |
+          set -e
+          mkdir -p output_artifacts
+          python3 - << 'PYEOF'
+          import os, re, json, base64, shutil, glob, urllib.request
+
+          app_name = os.environ.get('US_APP_NAME', '').strip()
+          pkg_name = os.environ.get('US_PACKAGE_NAME', '').strip()
+          ver_name = os.environ.get('US_VERSION_NAME', '').strip()
+          ver_code = os.environ.get('US_VERSION_CODE', '').strip()
+          extra_link = os.environ.get('US_EXTRA_LINK', '').strip()
+
+          has_gradle = os.path.exists('app/build.gradle') or os.path.exists('app/build.gradle.kts')
+          if not has_gradle:
+              print('No Gradle project found. Creating Universal Java/Kotlin Android Project...')
+              src_files = glob.glob('*.java') + glob.glob('*.kt') + glob.glob('src/**/*.java', recursive=True) + glob.glob('src/**/*.kt', recursive=True)
+              detected_pkg = pkg_name or 'com.us.cloudapp'
+              for sf in src_files:
+                  txt = open(sf, 'r', encoding='utf-8', errors='ignore').read()
+                  m = re.search(r'^\s*package\s+([a-zA-Z0-9_.]+)', txt, re.M)
+                  if m:
+                      detected_pkg = m.group(1)
+                      break
+              pkg_dir = os.path.join('app/src/main/java', *detected_pkg.split('.'))
+              os.makedirs(pkg_dir, exist_ok=True)
+              os.makedirs('app/src/main/res/values', exist_ok=True)
+              for sf in src_files:
+                  shutil.copy(sf, os.path.join(pkg_dir, os.path.basename(sf)))
+              open('settings.gradle', 'w').write('pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name = "USApp"\ninclude ":app"\n')
+              open('build.gradle', 'w').write('plugins { id "com.android.application" version "8.5.2" apply false }\n')
+              open('gradle.properties', 'w').write('org.gradle.jvmargs=-Xmx2048m\nandroid.useAndroidX=true\n')
+              app_id = pkg_name or detected_pkg
+              v_code = ver_code if ver_code.isdigit() else '1'
+              v_name = ver_name or '1.0'
+              open('app/build.gradle', 'w').write(f'plugins {{ id "com.android.application" }}\nandroid {{\n  namespace "{detected_pkg}"\n  compileSdk 35\n  defaultConfig {{\n    applicationId "{app_id}"\n    minSdk 21\n    targetSdk 35\n    versionCode {v_code}\n    versionName "{v_name}"\n  }}\n  buildTypes {{ release {{ minifyEnabled false }} }}\n  compileOptions {{ sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }}\n}}\n')
+              lbl = app_name or 'US App'
+              open('app/src/main/res/values/strings.xml', 'w').write(f'<resources><string name="app_name">{lbl}</string></resources>\n')
+              if not os.path.exists('app/src/main/AndroidManifest.xml'):
+                  open('app/src/main/AndroidManifest.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?><manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/><application android:label="@string/app_name" android:usesCleartextTraffic="true"><activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>')
+          else:
+              gradle_file = 'app/build.gradle' if os.path.exists('app/build.gradle') else 'app/build.gradle.kts'
+              gtxt = open(gradle_file, 'r', encoding='utf-8').read()
+              if pkg_name:
+                  gtxt = re.sub(r'(applicationId\s*=?\s*["\x27])([^"\x27]+)(["\x27])', r'\g<1>' + pkg_name + r'\g<3>', gtxt, count=1)
+              if ver_code.isdigit():
+                  gtxt = re.sub(r'(versionCode\s*=?\s*)(\d+)', r'\g<1>' + ver_code, gtxt, count=1)
+              if ver_name:
+                  gtxt = re.sub(r'(versionName\s*=?\s*["\x27])([^"\x27]+)(["\x27])', r'\g<1>' + ver_name + r'\g<3>', gtxt, count=1)
+              open(gradle_file, 'w', encoding='utf-8').write(gtxt)
+              if app_name:
+                  sxml = 'app/src/main/res/values/strings.xml'
+                  if os.path.exists(sxml):
+                      stxt = open(sxml, 'r', encoding='utf-8').read()
+                      stxt = re.sub(r'(<string\s+name="app_name"[^>]*>)([^<]*)(</string>)', r'\g<1>' + app_name + r'\g<3>', stxt)
+                      open(sxml, 'w', encoding='utf-8').write(stxt)
+
+          if extra_link:
+              os.makedirs('app/src/main/assets', exist_ok=True)
+              fname = extra_link.split('?')[0].split('/')[-1] or 'extra_asset.bin'
+              print('Downloading extra asset:', fname)
+              urllib.request.urlretrieve(extra_link, os.path.join('app/src/main/assets', fname))
+          PYEOF
+      - name: Compile APK
+        script: |
+          set -e
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleRelease || ./gradlew assembleDebug
+          else
+            gradle assembleRelease || gradle assembleDebug
+          fi
+      - name: Align, Sign (v1+v2+v3) & Verify APK
+        script: |
+          set -e
+          python3 - << 'PYEOF'
+          import os, re, glob, json, base64, shutil, secrets, subprocess
+
+          apks = glob.glob('app/build/outputs/apk/**/*.apk', recursive=True)
+          if not apks:
+              raise SystemExit('No APK generated!')
+          src_apk = sorted(apks, key=lambda p: (0 if 'release' in p else 1))[0]
+          safe_name = ''.join(c if c.isalnum() or c in '_-' else '_' for c in (os.environ.get('US_APP_NAME') or 'US_App'))
+          ver_name = ''.join(c if c.isalnum() or c in '._-' else '_' for c in (os.environ.get('US_VERSION_NAME') or '1.0'))
+          final_apk = f'output_artifacts/{safe_name}_v{ver_name}.apk'
+
+          ks_path = 'release.jks'
+          store_pass = ''
+          key_alias = ''
+          key_pass = ''
+
+          bundle_b64 = os.environ.get('US_KEY_BUNDLE_B64', '').strip()
+          jks_b64 = os.environ.get('US_KEYSTORE_B64', '').strip()
+
+          if bundle_b64:
+              print('Using uploaded .uskey bundle...')
+              bundle = json.loads(base64.b64decode(bundle_b64).decode('utf-8'))
+              open(ks_path, 'wb').write(base64.b64decode(bundle['keystore_b64']))
+              store_pass = bundle['store_pass']
+              key_alias = bundle['key_alias']
+              key_pass = bundle['key_pass']
+          elif jks_b64:
+              print('Using uploaded .jks keystore...')
+              open(ks_path, 'wb').write(base64.b64decode(jks_b64))
+              store_pass = os.environ.get('US_KEYSTORE_PASS', '')
+              key_alias = os.environ.get('US_KEY_ALIAS', '')
+              key_pass = os.environ.get('US_KEY_PASS', store_pass)
+          else:
+              # ALWAYS generate a fresh valid signing key so APK is NEVER unsigned
+              print('Generating new release keystore (.uskey)...')
+              store_pass = 'US_' + secrets.token_hex(8)
+              key_alias = 'us_key'
+              key_pass = store_pass
+              subprocess.check_call([
+                  'keytool', '-genkeypair', '-v',
+                  '-keystore', ks_path, '-storetype', 'PKCS12',
+                  '-keyalg', 'RSA', '-keysize', '2048', '-sigalg', 'SHA256withRSA',
+                  '-validity', '9125',
+                  '-alias', key_alias, '-storepass', store_pass, '-keypass', key_pass,
+                  '-dname', f'CN={safe_name}, O=USCloud, C=PK'
+              ])
+              bundle = {
+                  'keystore_b64': base64.b64encode(open(ks_path, 'rb').read()).decode('ascii'),
+                  'store_pass': store_pass,
+                  'key_alias': key_alias,
+                  'key_pass': key_pass
+              }
+              open(f'output_artifacts/{safe_name}_SignKey.uskey', 'w').write(json.dumps(bundle))
+
+          # Find latest valid build-tools folder containing both zipalign and apksigner
+          def ver_key(path):
+              base = os.path.basename(path)
+              nums = [int(x) for x in re.findall(r'\d+', base)]
+              is_rc = 0 if ('-' in base or 'rc' in base.lower()) else 1
+              return (nums, is_rc)
+
+          candidates = [
+              d for d in glob.glob(os.path.join(os.environ['ANDROID_SDK_ROOT'], 'build-tools', '*'))
+              if os.path.isfile(os.path.join(d, 'zipalign')) and os.path.isfile(os.path.join(d, 'apksigner'))
+          ]
+          if not candidates:
+              raise SystemExit('No Android build-tools with zipalign/apksigner found!')
+          bt = sorted(candidates, key=ver_key)[-1]
+          print('Using build-tools:', bt)
+
+          aligned_apk = 'aligned.apk'
+          subprocess.check_call([os.path.join(bt, 'zipalign'), '-f', '-p', '4', src_apk, aligned_apk])
+          subprocess.check_call([
+              os.path.join(bt, 'apksigner'), 'sign',
+              '--v1-signing-enabled', 'true',
+              '--v2-signing-enabled', 'true',
+              '--v3-signing-enabled', 'true',
+              '--ks', ks_path, '--ks-key-alias', key_alias,
+              '--ks-pass', 'pass:' + store_pass, '--key-pass', 'pass:' + key_pass,
+              '--out', final_apk, aligned_apk
+          ])
+          print('Verifying APK signature for Android 11-16...')
+          subprocess.check_call([os.path.join(bt, 'apksigner'), 'verify', '--verbose', '--print-certs', final_apk])
+          print('Final Verified APK Ready:', final_apk)
+          PYEOF
+    artifacts:
+      - output_artifacts/*.apk
+      - output_artifacts/*.uskey
